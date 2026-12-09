@@ -12,11 +12,13 @@ from extrude_die_align.billet_bench_fuzz.service import ExtrudePipelineRunner
 from extrude_die_align.die_check_audit.service import DieCheckAuditService
 from extrude_die_align.extrude_state_wal.contracts import (
     DieRulePolicy,
+    ShadowCandidateError,
     WalConflictError,
     WalFrozenError,
     WalNotFoundError,
 )
 from extrude_die_align.extrude_state_wal.service import ExtrudeStateWalService
+from extrude_die_align.policy_shadow_switch import CutoverGates, PolicyShadowSwitchService
 
 API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and WAL store check"},
@@ -25,6 +27,12 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/extrude/batches", "summary": "Submit billet micro-batch for alignment and commit"},
     {"method": "POST", "path": "/api/v1/extrude/policies/rollback", "summary": "Rollback checkpoint revision or retract batch"},
     {"method": "GET", "path": "/api/v1/extrude/audit", "summary": "Query parity reconciliation and rollback audit trail"},
+    {"method": "POST", "path": "/api/v1/extrude/shadow/candidates", "summary": "Register a candidate rule revision for shadow trials"},
+    {"method": "GET", "path": "/api/v1/extrude/shadow/candidates", "summary": "List shadow candidates and their lifecycle status"},
+    {"method": "GET", "path": "/api/v1/extrude/shadow/candidates/{candidate_id}", "summary": "Get one shadow candidate with trial evidence and cutover decision"},
+    {"method": "POST", "path": "/api/v1/extrude/shadow/trials", "summary": "Dry-run a batch against baseline and candidate without touching production results"},
+    {"method": "POST", "path": "/api/v1/extrude/shadow/cutover", "summary": "Evaluate evidence and automatically switch or reject the candidate"},
+    {"method": "POST", "path": "/api/v1/extrude/shadow/bench", "summary": "1000-billet shadow performance and memory budget benchmark"},
 )
 
 
@@ -46,6 +54,7 @@ class ExtrudeApiApp:
         self.wal = wal_service
         self.runner = ExtrudePipelineRunner(self.wal)
         self.audit = DieCheckAuditService()
+        self.shadow = PolicyShadowSwitchService(self.wal, self.runner)
 
     def _parse_body(self, raw_body: bytes | dict[str, Any] | None) -> dict[str, Any]:
         if raw_body is None:
@@ -98,6 +107,25 @@ class ExtrudeApiApp:
         if upper_method == "POST" and path == "/api/v1/extrude/policies/rollback":
             return self._handle_post_rollback(raw_body)
 
+        if upper_method == "POST" and path == "/api/v1/extrude/shadow/candidates":
+            return self._handle_shadow_register(raw_body)
+
+        if upper_method == "GET" and path == "/api/v1/extrude/shadow/candidates":
+            return 200, {"candidates": self.wal.list_shadow_candidates()}
+
+        if upper_method == "GET" and path.startswith("/api/v1/extrude/shadow/candidates/"):
+            candidate_id = path.rsplit("/", 1)[1]
+            return self._handle_shadow_get(candidate_id)
+
+        if upper_method == "POST" and path == "/api/v1/extrude/shadow/trials":
+            return self._handle_shadow_trial(raw_body)
+
+        if upper_method == "POST" and path == "/api/v1/extrude/shadow/cutover":
+            return self._handle_shadow_cutover(raw_body)
+
+        if upper_method == "POST" and path == "/api/v1/extrude/shadow/bench":
+            return self._handle_shadow_bench(raw_body)
+
         return 404, {"error": "not_found", "method": upper_method, "path": path}
 
     def _handle_post_batch(
@@ -112,6 +140,7 @@ class ExtrudeApiApp:
             window_start_ms = int(payload["window_start_ms"])
             window_end_ms = int(payload["window_end_ms"])
             micro_batch_size = int(payload.get("micro_batch_size", 32))
+            shadow_candidate_id = payload.get("shadow_candidate_id")
             raw_records = payload.get("records")
             if not isinstance(raw_records, list):
                 raise ValueError("records must be a list")
@@ -137,7 +166,7 @@ class ExtrudeApiApp:
         except ValueError as exc:
             return 400, {"error": "invalid_batch_window", "detail": str(exc)}
 
-        return 200, {
+        response = {
             "batch_id": outcome.batch_id,
             "status": outcome.receipt.status,
             "revision": outcome.receipt.revision,
@@ -157,6 +186,23 @@ class ExtrudeApiApp:
             "max_parity_delta": outcome.parity_summary.max_weight_delta,
             "parity_passed": outcome.parity_summary.parity_passed,
         }
+
+        # Optional at-the-entry shadow comparison: records a candidate trial but never changes
+        # the production commit above. A shadow failure must not fail the committed batch.
+        if shadow_candidate_id:
+            try:
+                comparison, stored = self.shadow.run_shadow_trial(
+                    candidate_id=str(shadow_candidate_id),
+                    batch_id=f"shadow:{batch_id}",
+                    raw_records=observations,
+                    window_start_ms=window_start_ms,
+                    window_end_ms=window_end_ms,
+                )
+                response["shadow_comparison"] = self._comparison_payload(comparison, stored)
+            except (ShadowCandidateError, WalConflictError, WalNotFoundError) as exc:
+                response["shadow_comparison"] = {"skipped": True, "detail": str(exc)}
+
+        return 200, response
 
     def _handle_post_rollback(
         self, raw_body: bytes | dict[str, Any] | None
@@ -198,6 +244,175 @@ class ExtrudeApiApp:
             "checkpoint": ckpt.to_dict(),
             "frozen_batch_count": snap["frozen_batch_count"],
         }
+
+    # ------------------------------------------------------------------
+    # Shadow / canary endpoints (never mutate production checkpoints)
+    # ------------------------------------------------------------------
+
+    def _comparison_payload(self, comparison, stored: dict[str, Any]) -> dict[str, Any]:
+        base = comparison.baseline
+        cand = comparison.candidate
+        return {
+            "candidate_id": stored["candidate_id"],
+            "trial_seq": stored["trial_seq"],
+            "batch_id": comparison.batch_id,
+            "baseline_revision": comparison.baseline_revision,
+            "accepted_count": comparison.accepted_count,
+            "ground_truth": {
+                "overheat": comparison.ground_truth_overheat,
+                "peak_exit_temp_c": round(comparison.ground_truth_peak_exit_c, 3),
+                "source": comparison.ground_truth_source,
+            },
+            "baseline": {
+                "rule_version": base.rule_version,
+                "annealing_recommended": base.anneal,
+                "risk_level": base.gate.risk_level,
+                "false_alarm": comparison.baseline_false_alarm,
+                "missed_overheat": comparison.baseline_missed_overheat,
+                "parity_passed": base.parity_passed,
+                "parity_delta": base.parity_delta,
+                "weights": list(base.weights),
+                "bias": base.bias,
+            },
+            "candidate": {
+                "rule_version": cand.rule_version,
+                "annealing_recommended": cand.anneal,
+                "risk_level": cand.gate.risk_level,
+                "false_alarm": comparison.candidate_false_alarm,
+                "missed_overheat": comparison.candidate_missed_overheat,
+                "parity_passed": cand.parity_passed,
+                "parity_delta": cand.parity_delta,
+                "weights": list(cand.weights),
+                "bias": cand.bias,
+            },
+            "compensation_delta": {
+                "cross_weight_max_abs_delta": comparison.cross_weight_max_abs_delta,
+                "cross_bias_delta": comparison.cross_bias_delta,
+            },
+            "performance": {
+                "elapsed_ratio": round(comparison.elapsed_ratio, 3),
+                "memory_ratio": round(comparison.memory_ratio, 3),
+                "perf_budget_ratio": comparison.perf_budget_ratio,
+                "note": "observational per-trial timing; authoritative gate uses /shadow/bench",
+            },
+        }
+
+    def _handle_shadow_register(
+        self, raw_body: bytes | dict[str, Any] | None
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            payload = self._parse_body(raw_body)
+            candidate_id = str(payload["candidate_id"])
+            policy = DieRulePolicy.from_dict(payload["policy"])
+            gates = CutoverGates.from_dict(payload.get("gates"))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return 400, {"error": "invalid_shadow_candidate_payload", "detail": str(exc)}
+
+        try:
+            row = self.shadow.register_candidate(candidate_id, policy, gates)
+        except ShadowCandidateError as exc:
+            return 409, {"error": "shadow_candidate_conflict", "detail": str(exc)}
+        return 200, {
+            "candidate_id": row["candidate_id"],
+            "status": row["status"],
+            "rule_version": row["rule_version"],
+            "policy_digest": row["policy_digest"],
+            "baseline_rule_version": row["baseline_rule_version"],
+            "min_trials": row["min_trials"],
+            "max_trials": row["max_trials"],
+            "perf_budget_ratio": row["perf_budget_ratio"],
+        }
+
+    def _handle_shadow_get(self, candidate_id: str) -> tuple[int, dict[str, Any]]:
+        try:
+            candidate = self.wal.get_shadow_candidate(candidate_id)
+        except WalNotFoundError as exc:
+            return 404, {"error": "candidate_not_found", "detail": str(exc)}
+        trials = self.wal.list_shadow_trials(candidate_id)
+        decision = self.wal.get_shadow_decision(candidate_id)
+        summary = self.shadow.summarize(candidate_id).to_dict()
+        return 200, {
+            "candidate_id": candidate_id,
+            "status": candidate["status"],
+            "rule_version": candidate["rule_version"],
+            "policy_digest": candidate["policy_digest"],
+            "baseline_rule_version": candidate["baseline_rule_version"],
+            "summary": summary,
+            "trials": trials,
+            "decision": decision,
+        }
+
+    def _handle_shadow_trial(
+        self, raw_body: bytes | dict[str, Any] | None
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            payload = self._parse_body(raw_body)
+            candidate_id = str(payload["candidate_id"])
+            batch_id = str(payload["batch_id"])
+            window_start_ms = int(payload["window_start_ms"])
+            window_end_ms = int(payload["window_end_ms"])
+            raw_records = payload.get("records")
+            if not isinstance(raw_records, list):
+                raise ValueError("records must be a list")
+            observations = [BilletObservation.from_dict(item) for item in raw_records]
+            auto_cutover = bool(payload.get("auto_cutover", False))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return 400, {"error": "invalid_shadow_trial_payload", "detail": str(exc)}
+
+        try:
+            comparison, stored = self.shadow.run_shadow_trial(
+                candidate_id=candidate_id,
+                batch_id=batch_id,
+                raw_records=observations,
+                window_start_ms=window_start_ms,
+                window_end_ms=window_end_ms,
+            )
+        except WalNotFoundError as exc:
+            return 404, {"error": "candidate_not_found", "detail": str(exc)}
+        except ShadowCandidateError as exc:
+            return 409, {"error": "shadow_trial_conflict", "detail": str(exc)}
+        except WalConflictError as exc:
+            return 409, {"error": "baseline_drift_conflict", "detail": str(exc)}
+
+        body = self._comparison_payload(comparison, stored)
+        if auto_cutover:
+            body["cutover"] = self.shadow.maybe_auto_cutover(candidate_id).to_dict()
+        return 200, body
+
+    def _handle_shadow_cutover(
+        self, raw_body: bytes | dict[str, Any] | None
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            payload = self._parse_body(raw_body)
+            candidate_id = str(payload["candidate_id"])
+            auto_promote = bool(payload.get("auto_promote", True))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return 400, {"error": "invalid_cutover_payload", "detail": str(exc)}
+        try:
+            decision = self.shadow.evaluate_cutover(candidate_id, auto_promote=auto_promote)
+        except WalNotFoundError as exc:
+            return 404, {"error": "candidate_not_found", "detail": str(exc)}
+        except WalConflictError as exc:
+            return 409, {"error": "revision_conflict", "detail": str(exc)}
+        return 200, decision.to_dict()
+
+    def _handle_shadow_bench(
+        self, raw_body: bytes | dict[str, Any] | None
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            payload = self._parse_body(raw_body)
+            candidate_id = str(payload["candidate_id"])
+            items = int(payload.get("items", 1000))
+            repetitions = int(payload.get("repetitions", 3))
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return 400, {"error": "invalid_shadow_bench_payload", "detail": str(exc)}
+        try:
+            report = self.shadow.run_shadow_bench(
+                candidate_id, items=items, repetitions=repetitions
+            )
+        except WalNotFoundError as exc:
+            return 404, {"error": "candidate_not_found", "detail": str(exc)}
+        return 200, report.to_dict()
 
 
 def create_http_server(

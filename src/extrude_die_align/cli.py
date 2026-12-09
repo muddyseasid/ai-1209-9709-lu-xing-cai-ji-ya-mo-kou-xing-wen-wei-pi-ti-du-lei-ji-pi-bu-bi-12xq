@@ -15,6 +15,7 @@ from extrude_die_align.billet_bench_fuzz.service import (
 from extrude_die_align.extrude_state_wal.contracts import DieRulePolicy
 from extrude_die_align.extrude_state_wal.service import ExtrudeStateWalService
 from extrude_die_align.http_api import create_http_server, load_default_policy
+from extrude_die_align.policy_shadow_switch import CutoverGates, PolicyShadowSwitchService
 
 
 def run_demo() -> dict[str, object]:
@@ -87,6 +88,81 @@ def run_demo() -> dict[str, object]:
     }
 
 
+def run_shadow_demo() -> dict[str, object]:
+    """Exercise the full shadow/canary loop without ever mutating production results."""
+    wal = ExtrudeStateWalService(":memory:")
+    wal.initialize(load_default_policy())
+    shadow = PolicyShadowSwitchService(wal)
+    fuzz = BilletBenchFuzzService()
+
+    base_ts = 1_700_000_000_000
+    end_ts = base_ts + 5_000_000
+    candidate_policy = DieRulePolicy(rule_version="die-rule-v2", anneal_trigger_c=578.0)
+    shadow.register_candidate(
+        "demo-candidate", candidate_policy, CutoverGates(min_trials=2, max_trials=5, perf_budget_ratio=2.0)
+    )
+
+    def hot_batch(seed: int) -> list[BilletObservation]:
+        recs = fuzz.generate_synthetic_billets(40, seed=seed)
+        out: list[BilletObservation] = []
+        for idx, rec in enumerate(recs):
+            if idx % 5 == 0:
+                data = rec.to_dict()
+                data["die_bearing_temp_c"] = 585.0
+                out.append(BilletObservation.from_dict(data))
+            else:
+                out.append(rec)
+        return out
+
+    comparisons = []
+    comparison, _ = shadow.run_shadow_trial(
+        "demo-candidate", "shadow-hot", hot_batch(11), base_ts, end_ts
+    )
+    comparisons.append(
+        {
+            "batch_id": comparison.batch_id,
+            "ground_truth_overheat": comparison.ground_truth_overheat,
+            "baseline_anneal": comparison.baseline.anneal,
+            "candidate_anneal": comparison.candidate.anneal,
+            "candidate_parity_passed": comparison.candidate.parity_passed,
+            "observed_elapsed_ratio": round(comparison.elapsed_ratio, 3),
+            "observed_memory_ratio": round(comparison.memory_ratio, 3),
+        }
+    )
+    comparison, _ = shadow.run_shadow_trial(
+        "demo-candidate",
+        "shadow-cold",
+        fuzz.generate_synthetic_billets(40, seed=12),
+        base_ts,
+        end_ts,
+    )
+    comparisons.append(
+        {
+            "batch_id": comparison.batch_id,
+            "ground_truth_overheat": comparison.ground_truth_overheat,
+            "baseline_anneal": comparison.baseline.anneal,
+            "candidate_anneal": comparison.candidate.anneal,
+            "candidate_parity_passed": comparison.candidate.parity_passed,
+            "observed_elapsed_ratio": round(comparison.elapsed_ratio, 3),
+            "observed_memory_ratio": round(comparison.memory_ratio, 3),
+        }
+    )
+
+    # Authoritative 1000-billet performance/memory benchmark gates the automatic cutover.
+    bench = shadow.run_shadow_bench("demo-candidate", items=1000, repetitions=3)
+    decision = shadow.maybe_auto_cutover("demo-candidate")
+    result = {
+        "candidate_id": "demo-candidate",
+        "shadow_trials": comparisons,
+        "bench_1000": bench.to_dict(),
+        "cutover_decision": decision.to_dict(),
+        "active_rule_version": wal.get_active_policy()[1].rule_version,
+        "production_committed_batches": wal.get_state_snapshot()["committed_batch_count"],
+    }
+    wal.close()
+    return result
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="extrude_die_align",
@@ -101,6 +177,16 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--batch-size", type=int, default=50)
 
     sub.add_parser("fault-replay", aliases=["fuzz"], help="Run 5-way parity and fault replay suite")
+
+    sub.add_parser("shadow-demo", help="Run shadow/canary two-revision comparison and auto-cutover demo")
+
+    shadow_bench_p = sub.add_parser(
+        "shadow-bench", help="Benchmark candidate vs active rule on 1000 billets (time and memory ratio)"
+    )
+    shadow_bench_p.add_argument("--candidate-id", default="cli-candidate")
+    shadow_bench_p.add_argument("--items", type=int, default=1000)
+    shadow_bench_p.add_argument("--repetitions", type=int, default=3)
+    shadow_bench_p.add_argument("--anneal-trigger-c", type=float, default=578.0)
 
     serve_p = sub.add_parser("serve", help="Start HTTP API server")
     serve_p.add_argument("--host", default="0.0.0.0")
@@ -128,6 +214,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = BilletBenchFuzzService().run_fault_replay()
         print(json.dumps(dataclasses.asdict(report), ensure_ascii=False, indent=2))
         return 0 if report.passed else 1
+
+    if args.command == "shadow-demo":
+        print(json.dumps(run_shadow_demo(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command == "shadow-bench":
+        wal = ExtrudeStateWalService(":memory:")
+        wal.initialize(load_default_policy())
+        shadow = PolicyShadowSwitchService(wal)
+        candidate = DieRulePolicy(
+            rule_version="die-rule-v2", anneal_trigger_c=float(args.anneal_trigger_c)
+        )
+        shadow.register_candidate(
+            args.candidate_id,
+            candidate,
+            CutoverGates(perf_budget_ratio=2.0),
+        )
+        report = shadow.run_shadow_bench(
+            args.candidate_id, items=args.items, repetitions=args.repetitions
+        )
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        wal.close()
+        return 0 if report.within_budget else 1
 
     if args.command == "serve":
         db_path = args.db_path or os.environ.get("EXTRUDE_DB_PATH", "/data/extrude_ledger.sqlite3")

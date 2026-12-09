@@ -12,9 +12,9 @@
 
 ## 2. 模块分层与单向依赖关系
 
-系统在 `src/extrude_die_align/` 下划分为 8 个职责独立、无环依赖的子包：
+系统在 `src/extrude_die_align/` 下划分为 9 个职责独立、无环依赖的子包：
 
-- `extrude_state_wal`：底层 SQLite WAL 持久化账本，管理规则版本、检查点快照、批次幂等记录、修订号乐观锁及冻结状态表。
+- `extrude_state_wal`：底层 SQLite WAL 持久化账本，管理规则版本、检查点快照、批次幂等记录、修订号乐观锁及冻结状态表；另含与正式表物理隔离的 `shadow_candidates` / `shadow_trials` / `shadow_benchmarks` / `shadow_promotions` 影子表。
 - `billet_batch_in`：批次数据接入、物理时间窗裁剪过滤、规范样本排序与微批补齐切分。
 - `ram_padding_zero`：热电偶哨兵检测、非有限读数隔离、填充零贡献掩码与带下界保护的特征统计归一化。
 - `die_shard_combiner`：按压机分片与规范键哈希分桶，执行微批和分片间的确定性统计量与梯度和归约。
@@ -22,6 +22,7 @@
 - `tearing_risk_gate`：区分传感器异常离群棒料与高负荷长尾样本，计算表面撕裂风险分值与模具退火触发条件，并在版本过时时拦截提交。
 - `die_check_audit`：批前/批后数值对账核验、可观测偏差指标生成以及回滚/撤回审计水位同步。
 - `billet_bench_fuzz`：串联完整挤压对齐流水线，并提供五态数值对拍器、故障回放集与线性复杂度压测入口。
+- `policy_shadow_switch`：在批次入口对同一批读数并行执行现版基线与候选新版规程，输出双版补偿/退火/误报漏报比对，维护影子试跑证据、千棒性能预算基准与自动换版门控；全程只读正式账本、只写影子表。
 
 顶层入口仅包含 `cli.py` 与 `http_api.py`，通过各子包公开接口编排执行。
 
@@ -31,3 +32,29 @@
 2. `ram_padding_zero`、`die_shard_combiner` 与 `profile_temp_accum` 共同绑定该 `rule_version` 与参数摘要 `policy_digest`；若权重状态所绑定的摘要与当前激活策略不一致，动量速度向量强制清零重置，防止跨版本动量残留。
 3. `tearing_risk_gate` 与 `die_check_audit` 核对批次携带的 `rule_version` 与 `expected_revision`；若在计算期间发生规则升级、回滚或目标批次已被撤回，提交阶段将返回冲突并冻结陈旧结果。
 4. 执行 `rollback_to_revision` 或 `retract_batch` 时，`extrude_state_wal` 在 `BEGIN IMMEDIATE` 事务内恢复目标检查点权重并把受影响批次标记为 `frozen`，确保后续请求无法复用失效状态。
+
+## 4. 影子规程比对与自动换版链路（`policy_shadow_switch`）
+
+换版前看不出新规程是否漏报、上线后退火误报频繁只能回滚，是本模块要消除的风险。它把"先验证、后换版"固化为系统行为，而不是人工赌切换时机。
+
+### 4.1 隔离与只读语义
+
+1. 候选规程注册时记录其针对的基线版本与摘要；状态机为 `observing -> promoted | rejected | cancelled`。
+2. 每次影子试跑先抓取正式账本的活动策略与最新检查点快照，随后所有计算均为无状态纯函数（复用 `_run_stateless_step`），不调用任何 `commit_*` / `publish_*` 写接口。
+3. 试跑证据、千棒基准、换版决策分别写入 `shadow_trials` / `shadow_benchmarks` / `shadow_promotions`，与 `extrude_checkpoints`、`batch_commits` 物理隔离；并发正式提交照常推进 `revision`，影子试跑既不阻塞也不被其篡改。若试跑期间基线版本已漂移（不再是注册时的基线），本次试跑以冲突拒绝，杜绝跨版本错配。
+4. 候选动量状态由 `state_from_checkpoint` 基于检查点构造，版本/摘要不一致时速度向量强制清零，避免跨规程动量残留。
+
+### 4.2 批入口双版比对
+
+1. 两版共用同一份 `ingest_batch` 规范化输出（同一时间窗、同一规范排序、同一接受样本集），保证差异只来自规程本身。
+2. 每个规程分别跑分块/微批路径与整批参考路径，计算权重/偏差的批不变偏差并对照各自 `max_parity_delta`；再用 `tearing_risk_gate` 以该规程参数重算退火提醒。
+3. 过热事实标签只取物理实测 `die_bearing_temp_c + max(0, exit_temp_rise_c)` 的峰值对现版 `anneal_trigger_c` 判定，与预测无关；据此对两版分别给出误报与漏报标记，并输出跨版权重/偏差差异。
+4. 单次试跑的耗时/内存比仅作观测；权威性能门来自独立的千棒基准（预热 + 多次中位数 + `tracemalloc` 峰值），结果持久化在 `shadow_benchmarks`，避免小样本计时抖动误判。
+
+### 4.3 系统决定换版时机
+
+`evaluate_cutover` 按以下顺序裁决，平衡"多试几炉耽误排产"与"切太早漏掉过热"：
+
+- 安全硬门（任一不过立即拒绝并保持现版）：候选漏过热数为 0、候选批不变性零失败、千棒基准耗时比与内存比均 ≤ `perf_budget_ratio`（默认 2.0）、候选误报数不超过基线。
+- 证据门槛（不足则继续观察，不提前切换）：试跑炉次 ≥ `min_trials` 且至少出现一次真实过热、且已完成千棒基准。
+- 全部满足且 `auto_promote=true` 时，经既有 `publish_rule_version` 乐观锁发布候选规程（修订号 +1、动量清零），并把候选标记为 `promoted`；`max_trials` 限制试跑炉次上限，防止无限期观察。

@@ -1,6 +1,6 @@
 PYTHONPATH := src
 
-.PHONY: test demo bench fault-replay serve
+.PHONY: test demo bench fault-replay shadow-demo shadow-bench serve
 
 test:
 	PYTHONPATH=$(PYTHONPATH) python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -13,6 +13,12 @@ bench:
 
 fault-replay:
 	PYTHONPATH=$(PYTHONPATH) python3 -m extrude_die_align.cli fault-replay
+
+shadow-demo:
+	PYTHONPATH=$(PYTHONPATH) python3 -m extrude_die_align.cli shadow-demo
+
+shadow-bench:
+	PYTHONPATH=$(PYTHONPATH) python3 -m extrude_die_align.cli shadow-bench --items 1000 --repetitions 3
 
 serve:
 	PYTHONPATH=$(PYTHONPATH) python3 -m extrude_die_align.cli serve --host 0.0.0.0 --port 8000

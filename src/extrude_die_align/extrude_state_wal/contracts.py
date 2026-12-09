@@ -18,6 +18,10 @@ class WalFrozenError(RuntimeError):
     """Raised when an operation touches a frozen or retracted batch."""
 
 
+class ShadowCandidateError(RuntimeError):
+    """Raised when a shadow/canary candidate registration or trial run is invalid."""
+
+
 @dataclass(frozen=True)
 class DieRulePolicy:
     rule_version: str = "die-rule-v1"
